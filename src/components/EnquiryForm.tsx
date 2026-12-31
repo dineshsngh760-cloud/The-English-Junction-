@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { CheckCircle2, MessageCircle, Phone } from 'lucide-react';
 import { ContactSettings, CourseItem, EnquiryContent, EnquiryFormValues, ScheduleBatch } from '../types/site';
 import { buildWhatsAppUrl, cleanPhoneDigits, validateEnquiryForm, ValidationErrors } from '../utils/siteLogic';
+import { insertEnquiryDirectToSupabase } from '../lib/supabase';
 import { Reveal } from './ui/MotionPrimitives';
 
 interface EnquiryFormProps {
@@ -32,6 +33,7 @@ export function EnquiryFormSection({
   });
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [preparedUrl, setPreparedUrl] = useState<string | null>(null);
+  const [savedToDb, setSavedToDb] = useState<'idle' | 'supabase' | 'local'>('idle');
 
   useEffect(() => {
     if (prefillCourse) {
@@ -60,6 +62,35 @@ export function EnquiryFormSection({
       message: values.message,
     });
     setPreparedUrl(url);
+    setSavedToDb('idle');
+
+    // Save enquiry record to Supabase SQL (via server route or direct client on static hosts)
+    fetch('/api/enquiries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: values.fullName,
+        mobile: values.mobile,
+        course: values.course,
+        preferredBatch: values.preferredBatch,
+        contactPreference: values.contactPreference,
+        message: values.message,
+      }),
+    })
+      .then(async (res) => {
+        if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+          const json = await res.json();
+          setSavedToDb(json.storageMode === 'supabase' ? 'supabase' : 'local');
+          return;
+        }
+        const ok = await insertEnquiryDirectToSupabase(values);
+        if (ok) setSavedToDb('supabase');
+      })
+      .catch(async () => {
+        const ok = await insertEnquiryDirectToSupabase(values);
+        if (ok) setSavedToDb('supabase');
+      });
+
     const win = window.open(url, '_blank', 'noopener,noreferrer');
     if (!win) {
       // Popup blocked: the explicit clickable anchor in confirmation banner handles it cleanly
@@ -267,6 +298,13 @@ export function EnquiryFormSection({
                   <CheckCircle2 className="w-5 h-5 text-emerald-300 shrink-0 mt-0.5" />
                   <div className="text-[13.5px] text-emerald-100">
                     <p className="font-medium">{content.confirmationNote}</p>
+                    {savedToDb !== 'idle' && (
+                      <p className="mt-1 text-[12px] text-emerald-300/90">
+                        {savedToDb === 'supabase'
+                          ? 'Your enquiry was also saved securely in our academy database.'
+                          : 'Your enquiry was also logged in the academy inbox.'}
+                      </p>
+                    )}
                     <a
                       href={preparedUrl}
                       target="_blank"

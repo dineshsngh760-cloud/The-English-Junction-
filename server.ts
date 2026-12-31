@@ -23,6 +23,7 @@ app.use(express.json({ limit: '4mb' }));
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DATA_FILE = path.resolve(DATA_DIR, 'site-data.json');
 const AUTH_FILE = path.resolve(DATA_DIR, 'editor-auth.json');
+const ENQUIRIES_FILE = path.resolve(DATA_DIR, 'enquiries.json');
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -214,14 +215,46 @@ app.post('/api/editor/change-password', requireEditorAuth, (req, res) => {
   res.json({ ok: true, message: 'Editor password updated securely.' });
 });
 
-// Optional Supabase client (server-side service role only when configured)
-const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '';
-const supabaseKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
-const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
+// Supabase SQL clients (publishable/anon key for public reads + enquiry inserts;
+// server-only SUPABASE_SERVICE_ROLE_KEY for CMS writes & reading enquiries)
+const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+const supabaseServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const supabasePublicKey = (
+  process.env.SUPABASE_PUBLISHABLE_KEY ||
+  process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  ''
+).trim();
+
+const supabaseAdmin =
+  supabaseUrl && supabaseServiceKey
+    ? createClient(supabaseUrl, supabaseServiceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+const supabasePublic =
+  supabaseUrl && (supabasePublicKey || supabaseServiceKey)
+    ? createClient(supabaseUrl, supabasePublicKey || supabaseServiceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+// Backwards-compatible alias for write/storage operations requiring admin privileges
+const supabase = supabaseAdmin;
+
+function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === 'PGRST205' ||
+    err.code === '42P01' ||
+    Boolean(err.message && err.message.includes('Could not find the table'))
+  );
+}
 
 function getStorageMode(): 'supabase' | 'local_dev_json' {
-  return supabase ? 'supabase' : 'local_dev_json';
+  return supabaseAdmin ? 'supabase' : 'local_dev_json';
 }
 
 // Gemini clients (server-side only, cached singletons with required User-Agent header)
@@ -350,17 +383,20 @@ const sitePayloadSchema = z.object({
 });
 
 async function readSiteData() {
-  if (supabase) {
-    const { data, error } = await supabase
-      .from('site_snapshot')
-      .select('data')
-      .eq('id', 'main')
-      .maybeSingle();
-    if (error) {
-      throw new Error(`Supabase read failed: ${error.message}`);
+  if (supabasePublic) {
+    try {
+      const { data, error } = await supabasePublic
+        .from('site_snapshot')
+        .select('data')
+        .eq('id', 'main')
+        .maybeSingle();
+      if (!error && data?.data) return data.data;
+      if (error && !isMissingTableError(error)) {
+        console.warn('Supabase site_snapshot read fallback:', error.message);
+      }
+    } catch (err: any) {
+      console.warn('Supabase read error, falling back:', err?.message || err);
     }
-    if (data?.data) return data.data;
-    return DEFAULT_SITE_DATA;
   }
 
   try {
@@ -396,6 +432,213 @@ async function writeSiteData(payload: Record<string, unknown>) {
   return withTimestamp;
 }
 
+function readLocalEnquiries() {
+  try {
+    if (fs.existsSync(ENQUIRIES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ENQUIRIES_FILE, 'utf-8'));
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {
+    // ignore corrupt fallback file
+  }
+  return [];
+}
+
+function writeLocalEnquiries(items: Array<Record<string, unknown>>) {
+  const tmpFile = path.resolve(DATA_DIR, `enquiries.${crypto.randomUUID()}.tmp`);
+  fs.writeFileSync(tmpFile, JSON.stringify(items, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, ENQUIRIES_FILE);
+}
+
+function mapEnquiryRow(row: any) {
+  return {
+    id: String(row.id),
+    fullName: String(row.full_name || ''),
+    mobile: String(row.mobile || ''),
+    course: String(row.course || ''),
+    preferredBatch: String(row.preferred_batch || ''),
+    contactPreference: row.contact_preference || 'WhatsApp',
+    message: String(row.message || ''),
+    status: row.status || 'new',
+    createdAt: row.created_at || new Date().toISOString(),
+  };
+}
+
+// ---------- SUPABASE STATUS & ENQUIRIES SQL API ----------
+
+app.get('/api/supabase/status', async (_req, res) => {
+  let tablesReady = false;
+  if (supabasePublic) {
+    try {
+      const { error } = await supabasePublic.from('site_snapshot').select('id').limit(1);
+      tablesReady = !error;
+    } catch {
+      tablesReady = false;
+    }
+  }
+  res.json({
+    connected: Boolean(supabasePublic),
+    canWriteCms: Boolean(supabaseAdmin),
+    tablesReady,
+    storageMode: getStorageMode(),
+  });
+});
+
+const enquiryCreateSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  mobile: z.string().trim().min(7).max(24),
+  course: z.string().trim().min(2).max(120),
+  preferredBatch: z.string().trim().max(160).optional().default(''),
+  contactPreference: z.enum(['WhatsApp', 'Phone Call', 'Visit Institute']).default('WhatsApp'),
+  message: z.string().trim().max(1500).optional().default(''),
+});
+
+app.post('/api/enquiries', async (req, res) => {
+  const parsed = enquiryCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please complete all required enquiry fields.' });
+    return;
+  }
+
+  const v = parsed.data;
+  if (supabasePublic) {
+    try {
+      const { error } = await supabasePublic.from('enquiries').insert({
+        full_name: v.fullName,
+        mobile: v.mobile,
+        course: v.course,
+        preferred_batch: v.preferredBatch,
+        contact_preference: v.contactPreference,
+        message: v.message,
+        status: 'new',
+        source: 'website',
+      });
+      if (!error) {
+        res.status(201).json({ ok: true, storageMode: 'supabase' });
+        return;
+      }
+      if (!isMissingTableError(error)) {
+        console.warn('Supabase enquiry insert fallback:', error.message);
+      }
+    } catch (err: any) {
+      console.warn('Supabase enquiry insert error:', err?.message || err);
+    }
+  }
+
+  const existing = readLocalEnquiries();
+  const record = {
+    id: crypto.randomUUID(),
+    full_name: v.fullName,
+    mobile: v.mobile,
+    course: v.course,
+    preferred_batch: v.preferredBatch,
+    contact_preference: v.contactPreference,
+    message: v.message,
+    status: 'new',
+    created_at: new Date().toISOString(),
+  };
+  writeLocalEnquiries([record, ...existing].slice(0, 500));
+  res.status(201).json({ ok: true, storageMode: 'local_dev_json' });
+});
+
+app.get('/api/enquiries', requireEditorAuth, async (_req, res) => {
+  if (supabaseAdmin) {
+    try {
+      const { data, error } = await supabaseAdmin
+        .from('enquiries')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (error) {
+        if (isMissingTableError(error)) {
+          res.json({
+            enquiries: readLocalEnquiries().map(mapEnquiryRow),
+            storageMode: 'local_dev_json',
+            notice: 'Run supabase/schema.sql in your Supabase SQL Editor to create the enquiries table.',
+          });
+          return;
+        }
+        throw new Error(error.message);
+      }
+      res.json({
+        enquiries: (data || []).map(mapEnquiryRow),
+        storageMode: 'supabase',
+      });
+      return;
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Could not read enquiries from Supabase.' });
+      return;
+    }
+  }
+
+  res.json({
+    enquiries: readLocalEnquiries().map(mapEnquiryRow),
+    storageMode: 'local_dev_json',
+    notice: supabasePublic
+      ? 'Supabase is connected with the publishable key. New student enquiries save to Supabase SQL, and adding SUPABASE_SERVICE_ROLE_KEY in server secrets unlocks reading them directly from Supabase here.'
+      : 'Local inbox active. Run supabase/schema.sql in Supabase to enable PostgreSQL storage.',
+  });
+});
+
+app.patch('/api/enquiries/:id', requireEditorAuth, async (req, res) => {
+  const schema = z.object({ status: z.enum(['new', 'contacted', 'enrolled']) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid enquiry status.' });
+    return;
+  }
+  const id = String(req.params.id || '').trim();
+  if (!id || id.length > 80) {
+    res.status(400).json({ error: 'Invalid enquiry id.' });
+    return;
+  }
+
+  if (supabaseAdmin) {
+    try {
+      const { error } = await supabaseAdmin
+        .from('enquiries')
+        .update({ status: parsed.data.status })
+        .eq('id', id);
+      if (error) throw new Error(error.message);
+      res.json({ ok: true, storageMode: 'supabase' });
+      return;
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update enquiry status.' });
+      return;
+    }
+  }
+
+  const next = readLocalEnquiries().map((item: any) =>
+    item.id === id ? { ...item, status: parsed.data.status } : item
+  );
+  writeLocalEnquiries(next);
+  res.json({ ok: true, storageMode: 'local_dev_json' });
+});
+
+app.delete('/api/enquiries/:id', requireEditorAuth, async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (!id || id.length > 80) {
+    res.status(400).json({ error: 'Invalid enquiry id.' });
+    return;
+  }
+
+  if (supabaseAdmin) {
+    try {
+      const { error } = await supabaseAdmin.from('enquiries').delete().eq('id', id);
+      if (error) throw new Error(error.message);
+      res.json({ ok: true, storageMode: 'supabase' });
+      return;
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete enquiry.' });
+      return;
+    }
+  }
+
+  const next = readLocalEnquiries().filter((item: any) => item.id !== id);
+  writeLocalEnquiries(next);
+  res.json({ ok: true, storageMode: 'local_dev_json' });
+});
+
 // ---------- SITE CMS API ----------
 
 app.get('/api/site', async (_req, res) => {
@@ -405,10 +648,13 @@ app.get('/api/site', async (_req, res) => {
     res.json({
       data,
       storageMode: mode,
+      supabaseConnected: Boolean(supabasePublic),
       notice:
-        mode === 'local_dev_json'
-          ? 'Local development storage active. Connect Supabase credentials in .env for cloud multi-device persistence.'
-          : 'Connected to Supabase cloud storage.',
+        mode === 'supabase'
+          ? 'Connected to Supabase PostgreSQL.'
+          : supabasePublic
+            ? 'Supabase publishable connection active. Add SUPABASE_SERVICE_ROLE_KEY in server secrets to enable cloud CMS writes.'
+            : 'Local development storage active. Connect Supabase credentials in .env for cloud multi-device persistence.',
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Unable to load website content.' });

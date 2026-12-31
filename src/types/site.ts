@@ -275,6 +275,20 @@ export interface EnquiryFormValues {
 
 export type StorageMode = 'supabase' | 'local_dev_json';
 
+export type EnquiryStatus = 'new' | 'contacted' | 'enrolled';
+
+export interface EnquiryRecord {
+  id: string;
+  fullName: string;
+  mobile: string;
+  course: string;
+  preferredBatch: string;
+  contactPreference: 'WhatsApp' | 'Phone Call' | 'Visit Institute';
+  message: string;
+  status: EnquiryStatus;
+  createdAt: string;
+}
+
 export interface SiteApiResponse {
   data: SiteData;
   storageMode: StorageMode;

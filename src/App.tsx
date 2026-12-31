@@ -4,6 +4,7 @@ import { PhoneCall, MessageCircle, Sparkles } from 'lucide-react';
 import { CourseItem, ScheduleBatch, SiteData, StorageMode } from './types/site';
 import { DEFAULT_SITE_DATA } from './data/defaultSite';
 import { cleanPhoneDigits } from './utils/siteLogic';
+import { fetchSiteSnapshotFromSupabase } from './lib/supabase';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
 import { AboutSection, TrustHighlightsStrip } from './components/TrustAndAbout';
@@ -47,7 +48,7 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
-  // Load persisted site data from backend (falls back silently to defaults on static hosts)
+  // Load persisted site data from backend (or public Supabase SQL on static hosts like GitHub Pages)
   useEffect(() => {
     let active = true;
     fetch('/api/site')
@@ -57,16 +58,28 @@ export default function App() {
         if (!ct.includes('application/json')) return null;
         return res.json();
       })
-      .then((json) => {
-        if (!active || !json) return;
+      .then(async (json) => {
+        if (!active) return;
         if (json?.data?.settings) {
           setSiteData(json.data);
           setSavedSnapshot(json.data);
+          if (json?.storageMode) setStorageMode(json.storageMode);
+          return;
         }
-        if (json?.storageMode) setStorageMode(json.storageMode);
+        const remote = await fetchSiteSnapshotFromSupabase();
+        if (active && remote) {
+          setSiteData(remote);
+          setSavedSnapshot(remote);
+          setStorageMode('supabase');
+        }
       })
-      .catch(() => {
-        // Static hosting (e.g. GitHub Pages) has no backend API — keep DEFAULT_SITE_DATA
+      .catch(async () => {
+        const remote = await fetchSiteSnapshotFromSupabase();
+        if (active && remote) {
+          setSiteData(remote);
+          setSavedSnapshot(remote);
+          setStorageMode('supabase');
+        }
       });
     return () => {
       active = false;

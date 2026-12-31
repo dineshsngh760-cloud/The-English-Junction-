@@ -40,6 +40,7 @@ import { ThemeCustomizer } from './editor/ThemeCustomizer';
 import { CourseManager } from './editor/CourseManager';
 import { ScheduleManager } from './editor/ScheduleManager';
 import { GalleryManager } from './editor/GalleryManager';
+import { EnquiriesManager } from './editor/EnquiriesManager';
 import { AVAILABLE_ICON_NAMES } from './ui/Icon';
 
 type EditorTab =
@@ -54,6 +55,7 @@ type EditorTab =
   | 'testimonials'
   | 'instagram'
   | 'enquiry'
+  | 'leads'
   | 'contact'
   | 'faqs'
   | 'footer'
@@ -71,6 +73,7 @@ const TABS: Array<{ id: EditorTab; label: string; Icon: React.ComponentType<{ cl
   { id: 'testimonials', label: 'Testimonials', Icon: Quote },
   { id: 'instagram', label: 'Instagram', Icon: Instagram },
   { id: 'enquiry', label: 'Enquiry Form', Icon: MessageCircle },
+  { id: 'leads', label: 'Student Leads', Icon: MessageCircle },
   { id: 'contact', label: 'Contact Info', Icon: MapPin },
   { id: 'faqs', label: 'FAQs', Icon: HelpCircle },
   { id: 'footer', label: 'Footer', Icon: Layout },
@@ -1541,6 +1544,10 @@ export function WebsiteEditor({
                     authToken={authToken}
                   />
                 </div>
+              )}
+
+              {activeTab === 'leads' && (
+                <EnquiriesManager authToken={authToken} onNotify={notify} />
               )}
             </div>
           )}

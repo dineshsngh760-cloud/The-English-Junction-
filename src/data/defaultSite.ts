@@ -763,7 +763,7 @@ export const DEFAULT_SITE_DATA: SiteData = {
     submitLabel: 'Send Enquiry on WhatsApp',
     callLabel: 'Call Now',
     privacyNotice:
-      'Your enquiry details are formatted locally into a WhatsApp message so you stay in control. We do not store personal form submissions on our server.',
+      'I agree to share these details so The English Junction can follow up via WhatsApp or phone and log my enquiry in the academy database.',
     confirmationNote:
       'WhatsApp link prepared. Please review and press Send inside WhatsApp to deliver your enquiry to The English Junction.',
   },
