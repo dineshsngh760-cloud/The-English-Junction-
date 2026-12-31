@@ -1,0 +1,6 @@
+{
+  "name": "The English Junction",
+  "description": "Premium English language training and communication academy in M.P. Nagar, Bhopal, with interactive courses, schedule, enquiry system, Google Maps location, and a footer-only visual website editor.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
